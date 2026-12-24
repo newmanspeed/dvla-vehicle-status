@@ -24,6 +24,7 @@ from threading import Lock
 OPTIONS_PATH = "/data/options.json"
 PREV_ENTITIES_PATH = "/data/prev_entities.json"
 NOTES_PATH = "/data/notes.json"
+PHOTOS_DIR = "/data/photos"
 DVLA_URL = "https://driver-vehicle-licensing.api.gov.uk/vehicle-enquiry/v1/vehicles"
 PORT = 5001
 # HA core on HAOS is normally reachable on the hassio network as
@@ -81,6 +82,66 @@ def parse_car_images(text):
         if reg and url:
             out[reg.upper()] = url
     return out
+
+
+def _local_photo(reg):
+    """Path of a photo uploaded via the notes page, or None."""
+    reg = reg.lower()
+    try:
+        for name in os.listdir(PHOTOS_DIR):
+            if name.lower().startswith(reg + "."):
+                return os.path.join(PHOTOS_DIR, name)
+    except OSError:
+        pass
+    return None
+
+
+def _image_ext(data):
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def save_uploaded_photo(reg, content_type, body):
+    """Store an uploaded photo for a vehicle. Returns (path, error)."""
+    from email import policy
+    from email.parser import BytesParser
+    if len(body) > 12 * 1024 * 1024:
+        return None, "image too large (max 10 MB)"
+    header = ("Content-Type: %s\r\nMIME-Version: 1.0\r\n\r\n" % content_type).encode()
+    try:
+        msg = BytesParser(policy=policy.default).parsebytes(header + body)
+    except Exception as exc:
+        return None, "could not parse upload: %s" % exc
+    for part in msg.iter_parts():
+        if part.get_content_maintype() == "multipart":
+            continue
+        data = part.get_payload(decode=True)
+        if not data:
+            continue
+        ext = _image_ext(data)
+        if not ext:
+            return None, "not a recognised image (JPEG, PNG, GIF or WebP)"
+        if len(data) > 10 * 1024 * 1024:
+            return None, "image too large (max 10 MB)"
+        old = _local_photo(reg)
+        if old:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        os.makedirs(PHOTOS_DIR, exist_ok=True)
+        path = os.path.join(PHOTOS_DIR, "%s.%s" % (reg.lower(), ext))
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path, None
+    return None, "no image found in the upload"
 
 
 def load_notes():
@@ -262,27 +323,27 @@ TILE_COLORS = {
 }
 
 TILES_CSS = """
-body{font-family:sans-serif;margin:16px;background:#f4f4f4;color:#1a1a1a}
+body{font-family:sans-serif;margin:12px;background:#f4f4f4;color:#1a1a1a}
 @media (prefers-color-scheme: dark){body{background:#111;color:#eee}
  a.tile{box-shadow:0 1px 6px rgba(0,0,0,.6)}}
-h1{font-size:20px;margin:0 0 2px}
-.meta{font-size:12px;opacity:.6;margin-bottom:14px}
+h1{font-size:18px;margin:0 0 2px}
+.meta{font-size:12px;opacity:.6;margin-bottom:10px}
 .meta a{color:#03a9f4}
-.grid{display:flex;flex-wrap:wrap;gap:14px}
-a.tile{display:block;width:230px;border:3px solid;border-radius:14px;
- padding:10px;text-decoration:none;color:#1a1a1a;
+.grid{display:flex;flex-wrap:wrap;gap:10px}
+a.tile{display:block;width:196px;border:3px solid;border-radius:12px;
+ padding:8px;text-decoration:none;color:#1a1a1a;
  box-shadow:0 1px 4px rgba(0,0,0,.15)}
 a.tile:hover{filter:brightness(.97)}
-a.tile img{width:100%;height:120px;object-fit:cover;border-radius:8px;
+a.tile img{width:100%;height:96px;object-fit:cover;border-radius:6px;
  display:block}
-.ph{height:120px;border-radius:8px;background:rgba(0,0,0,.06);
- display:flex;align-items:center;justify-content:center;font-size:52px}
-.name{font-weight:700;font-size:15px;margin-top:8px}
-.sub{opacity:.65;font-size:12px}
-.stat{font-size:13px;margin-top:6px}
-.tax{font-size:12px;opacity:.8;margin-top:2px}
-.note{font-size:12px;margin-top:6px;font-style:italic}
-.hint{font-size:11px;margin-top:8px;opacity:.55}
+.ph{height:96px;border-radius:6px;background:rgba(0,0,0,.06);
+ display:flex;align-items:center;justify-content:center;font-size:44px}
+.name{font-weight:700;font-size:14px;margin-top:6px}
+.sub{opacity:.65;font-size:11px}
+.stat{font-size:12px;margin-top:4px}
+.tax{font-size:11px;opacity:.8;margin-top:2px}
+.note{font-size:11px;margin-top:4px;font-style:italic}
+.hint{font-size:10px;margin-top:6px;opacity:.55}
 .wait{padding:40px;text-align:center;opacity:.7}
 """
 
@@ -296,7 +357,7 @@ def tiles_page(snapshot):
         border, tint, dot = TILE_COLORS.get(a.get("status_color", "green"),
                                             TILE_COLORS["green"])
         reg = esc(a.get("registration", ""))
-        if a.get("image_url"):
+        if a.get("image_url") or _local_photo(a.get("registration", "")):
             img = ('<img src="/photo/%s" alt="%s" '
                    'onerror="this.style.display=\'none\'">'
                    % (reg, esc(a.get("friendly_name", ""), quote=True)))
@@ -434,18 +495,43 @@ def notes_page(reg, snapshot):
             break
     text = load_notes().get(reg.lower(), "")
     import html as _html
+    has_photo = bool(_local_photo(reg))
+    photo_html = (
+        "<div style='margin:16px 0'>"
+        "<img src='/photo/%s' style='max-width:100%%;max-height:200px;"
+        "border-radius:8px;display:block' "
+        "onerror=\"this.style.display='none'\">"
+        "<form method='post' action='/notes/%s/photo' "
+        "enctype='multipart/form-data' style='margin-top:8px'>"
+        "<input type='file' name='photo' accept='image/*'>"
+        "<br><button type='submit'>%s</button></form>%s</div>"
+        % (reg, reg, "Replace photo" if has_photo else "Upload photo",
+           ("<form method='post' action='/notes/%s/photo/delete' "
+            "style='margin-top:6px'><button type='submit'>Remove photo</button>"
+            "</form>" % reg) if has_photo else "")
+    )
     return (
         "<html><head><meta name='viewport' content='width=device-width'>"
         "<title>Notes - %s</title><style>%s</style></head><body>"
         "<p><a href='/tiles'>&larr; back to garage</a></p>"
         "<h2>%s <small>(%s)</small></h2>"
+        "%s"
         "<form method='post' action='/notes/%s'>"
         "<textarea name='notes' placeholder='Service due, insurance renewal, "
         "tyre pressures, anything...'>%s</textarea>"
         "<br><button type='submit'>Save note</button>"
         "</form></body></html>"
     ) % (_html.escape(name), PAGE_STYLE, _html.escape(name), _html.escape(owner),
-         reg, _html.escape(text))
+         photo_html, reg, _html.escape(text))
+
+
+def back_page(reg, msg):
+    return (
+        "<html><head><meta name='viewport' content='width=device-width'>"
+        "<title>Done</title><style>%s</style></head><body>"
+        "<h2>%s</h2><p><a href='/notes/%s'>Back to notes &amp; photo</a> "
+        "&middot; <a href='/tiles'>Back to garage</a></p></body></html>"
+    ) % (PAGE_STYLE, msg, reg)
 
 
 def saved_page(reg, ok):
@@ -509,8 +595,22 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"error": "not found"}, code=404)
 
     def _serve_photo(self, reg):
-        """Serve a car photo: 302 for external URLs, proxy for /local/...
-        paths (which only resolve on the HA origin)."""
+        """Serve a car photo: uploaded photo first, then the car_images
+        option (302 for external URLs, proxy for /local/... paths which
+        only resolve on the HA origin)."""
+        local = _local_photo(reg)
+        if local:
+            import mimetypes
+            ctype = mimetypes.guess_type(local)[0] or "application/octet-stream"
+            with open(local, "rb") as fh:
+                data = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         images = parse_car_images(load_options().get("car_images", ""))
         url = images.get(reg)
         if not url:
@@ -543,11 +643,27 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"error": "could not fetch image: %s" % exc}, code=404)
 
     def do_POST(self):
-        if self.path.startswith("/notes/"):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        if self.path.startswith("/notes/") and self.path.endswith("/photo"):
+            reg = self.path[len("/notes/"):-len("/photo")].strip("/").upper()
+            path, err = save_uploaded_photo(reg, self.headers.get("Content-Type", ""), body)
+            log("photo upload %s: %s" % (reg, err or path))
+            self._send(back_page(reg, err or "Photo saved for %s." % reg),
+                       ctype="text/html", code=200 if not err else 400)
+        elif self.path.startswith("/notes/") and self.path.endswith("/photo/delete"):
+            reg = self.path[len("/notes/"):-len("/photo/delete")].strip("/").upper()
+            old = _local_photo(reg)
+            if old:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+            self._send(back_page(reg, "Photo removed." if old else "No photo to remove."),
+                       ctype="text/html")
+        elif self.path.startswith("/notes/"):
             reg = self.path[len("/notes/"):].strip("/").upper()
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length).decode(errors="replace")
-            form = urllib.parse.parse_qs(body)
+            form = urllib.parse.parse_qs(body.decode(errors="replace"))
             text = (form.get("notes", [""])[0]).strip()[:2000]
             ok = apply_note(reg, text)
             self._send(saved_page(reg, ok), ctype="text/html")
