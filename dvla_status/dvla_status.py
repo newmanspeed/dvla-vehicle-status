@@ -15,6 +15,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +23,7 @@ from threading import Lock
 
 OPTIONS_PATH = "/data/options.json"
 PREV_ENTITIES_PATH = "/data/prev_entities.json"
+NOTES_PATH = "/data/notes.json"
 DVLA_URL = "https://driver-vehicle-licensing.api.gov.uk/vehicle-enquiry/v1/vehicles"
 PORT = 5001
 # HA core on HAOS is normally reachable on the hassio network as
@@ -68,6 +70,74 @@ def parse_vehicles(text):
     return out
 
 
+def parse_car_images(text):
+    """Entries like 'REG, https://.../photo.jpg' separated by ; or newlines."""
+    out = {}
+    for line in re.split(r"[\n;]+", text or ""):
+        line = line.strip()
+        if not line or line.startswith("#") or "," not in line:
+            continue
+        reg, url = [p.strip() for p in line.split(",", 1)]
+        if reg and url:
+            out[reg.upper()] = url
+    return out
+
+
+def load_notes():
+    try:
+        with open(NOTES_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def apply_note(reg, text):
+    """Save a note for a vehicle and re-publish its sensor immediately."""
+    reg = reg.upper()
+    notes = load_notes()
+    notes[reg.lower()] = text
+    try:
+        with open(NOTES_PATH, "w", encoding="utf-8") as fh:
+            json.dump(notes, fh)
+    except Exception as exc:
+        log("could not save notes file: %s" % exc)
+    options = load_options()
+    token = options.get("ha_token", "")
+    base = _cache.get("ha_base")
+    with _lock:
+        metas = _cache["vehicles"]
+    found = False
+    for m in metas:
+        if m["registration"].upper() == reg:
+            found = True
+            if text:
+                m["attributes"]["notes"] = text
+            else:
+                m["attributes"].pop("notes", None)
+            if base and token:
+                try:
+                    ha_request(base, token, "POST", "/api/states/%s" % m["entity"],
+                               {"state": m["state"], "attributes": m["attributes"]})
+                except Exception as exc:
+                    log("could not re-publish %s after note save: %s" % (m["entity"], exc))
+    log("note saved for %s" % reg)
+    return found
+
+
+def status_of(mot_days, tax_status, warn_days):
+    """Green / yellow / red tile colouring plus a list of issues."""
+    issues = []
+    if mot_days is not None:
+        if mot_days < 0:
+            issues.append("MOT expired")
+        elif mot_days <= warn_days:
+            issues.append("MOT due in %d days" % mot_days)
+    if tax_status == "Not taxed":
+        issues.append("Not taxed")
+    color = "red" if "MOT expired" in issues else ("yellow" if issues else "green")
+    return color, issues
+
+
 def entity_id_for(v):
     slug = "".join(c if c.isalnum() else "_" for c in v["reg"].lower()).strip("_")
     return "sensor.dvla_%s" % slug
@@ -100,18 +170,22 @@ def days_until(datestr):
         return None
 
 
-def build_sensor(v, data, error):
+def build_sensor(v, data, error, image_url="", notes="", warn_days=30):
     ent = entity_id_for(v)
     if data is None:
-        return ent, {
-            "state": "Unavailable",
-            "attributes": {
-                "friendly_name": v["name"] or v["reg"],
-                "owner": v["owner"],
-                "registration": v["reg"],
-                "error": error or "lookup failed",
-            },
+        attrs = {
+            "friendly_name": v["name"] or v["reg"],
+            "owner": v["owner"],
+            "registration": v["reg"],
+            "error": error or "lookup failed",
+            "status_color": "yellow",
+            "issues": "lookup failed",
         }
+        if image_url:
+            attrs["image_url"] = image_url
+        if notes:
+            attrs["notes"] = notes
+        return ent, {"state": "Unavailable", "attributes": attrs}
     mot_expiry = data.get("motExpiryDate")
     mot_days = days_until(mot_expiry)
     if mot_days is None:
@@ -141,6 +215,14 @@ def build_sensor(v, data, error):
         "tax_status": data.get("taxStatus"),
         "tax_due_date": data.get("taxDueDate"),
     }
+    color, issues = status_of(mot_days, data.get("taxStatus"), warn_days)
+    attrs["status_color"] = color
+    if issues:
+        attrs["issues"] = ", ".join(issues)
+    if image_url:
+        attrs["image_url"] = image_url
+    if notes:
+        attrs["notes"] = notes
     attrs = {k: val for k, val in attrs.items() if val is not None}
     return ent, {"state": mot_state[:255], "attributes": attrs}
 
@@ -173,7 +255,7 @@ def detect_ha(options):
     return None
 
 
-def publish(base, token, entity_states, vehicles_meta, errors):
+def publish(base, token, entity_states, vehicles_meta, errors, addon_url=""):
     with _lock:
         _cache["vehicles"] = vehicles_meta
         _cache["errors"] = errors
@@ -193,6 +275,7 @@ def publish(base, token, entity_states, vehicles_meta, errors):
                 "friendly_name": "DVLA garage",
                 "vehicles": entity_ids,
                 "last_refresh": _cache["last_refresh"],
+                "addon_url": addon_url,
             },
         })
     # Retire sensors for vehicles that were removed from the list.
@@ -228,10 +311,15 @@ def refresh_once(options):
         log("could not reach Home Assistant - set ha_url if auto-detection fails")
         return
     token = options.get("ha_token", "")
+    images = parse_car_images(options.get("car_images", ""))
+    notes = load_notes()
+    warn_days = int(options.get("mot_warn_days") or 30)
+    addon_url = (options.get("addon_url") or "").rstrip("/")
     states, meta, errors = [], [], {}
     for v in vehicles:
         data, err = dvla_lookup(v["reg"], api_key)
-        ent, payload = build_sensor(v, data, err)
+        ent, payload = build_sensor(v, data, err, images.get(v["reg"], ""),
+                                    notes.get(v["reg"].lower(), ""), warn_days)
         states.append((ent, payload))
         meta.append({"entity": ent, "owner": v["owner"], "registration": v["reg"],
                      "state": payload["state"], "attributes": payload["attributes"]})
@@ -239,7 +327,53 @@ def refresh_once(options):
             errors[v["reg"]] = err
             log("%s: %s" % (v["reg"], err))
         time.sleep(1.5)  # DVLA rate limit is 2 requests/second
-    publish(base, token, states, meta, errors)
+    publish(base, token, states, meta, errors, addon_url)
+
+
+PAGE_STYLE = (
+    "body{font-family:sans-serif;background:#f4f4f4;color:#222;max-width:640px;"
+    "margin:24px auto;padding:0 16px}"
+    "textarea{width:100%;box-sizing:border-box;min-height:160px;font-size:15px;"
+    "padding:10px;border-radius:8px;border:1px solid #bbb}"
+    "button{margin-top:10px;padding:10px 22px;font-size:15px;border:0;"
+    "border-radius:8px;background:#03a9f4;color:#fff;cursor:pointer}"
+    "a{color:#03a9f4}"
+)
+
+
+def notes_page(reg, snapshot):
+    name, owner = reg, ""
+    for v in snapshot["vehicles"]:
+        if v["registration"].upper() == reg:
+            name = v["attributes"].get("friendly_name", reg)
+            owner = v["attributes"].get("owner", "")
+            break
+    text = load_notes().get(reg.lower(), "")
+    import html as _html
+    return (
+        "<html><head><meta name='viewport' content='width=device-width'>"
+        "<title>Notes - %s</title><style>%s</style></head><body>"
+        "<p><a href='/'>&larr; back to status</a></p>"
+        "<h2>%s <small>(%s)</small></h2>"
+        "<form method='post' action='/notes/%s'>"
+        "<textarea name='notes' placeholder='Service due, insurance renewal, "
+        "tyre pressures, anything...'>%s</textarea>"
+        "<br><button type='submit'>Save note</button>"
+        "</form></body></html>"
+    ) % (_html.escape(name), PAGE_STYLE, _html.escape(name), _html.escape(owner),
+         reg, _html.escape(text))
+
+
+def saved_page(reg, ok):
+    msg = ("Note saved. It will show on the dashboard tile after the page "
+           "reloads (within a few seconds)." if ok else
+           "Vehicle not recognised - it may have been removed from the list.")
+    return (
+        "<html><head><meta name='viewport' content='width=device-width'>"
+        "<title>Saved</title><style>%s</style></head><body>"
+        "<h2>%s</h2><p><a href='/notes/%s'>Edit again</a> &middot; "
+        "<a href='/'>Back to status</a></p></body></html>"
+    ) % (PAGE_STYLE, msg, reg)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -256,25 +390,45 @@ class Handler(BaseHTTPRequestHandler):
             snapshot = json.loads(json.dumps(_cache))
         if self.path.startswith("/api/vehicles"):
             self._send(snapshot)
+        elif self.path.startswith("/notes/"):
+            reg = self.path[len("/notes/"):].strip("/").upper()
+            self._send(notes_page(reg, snapshot), ctype="text/html")
         elif self.path == "/" or self.path.startswith("/index"):
             rows = []
             for v in snapshot["vehicles"]:
                 a = v["attributes"]
+                note = a.get("notes", "")
+                note_link = ("<a href='/notes/%s'>%s</a>" % (
+                    v["registration"],
+                    (note[:40] + ("..." if len(note) > 40 else "")) or "add note"))
                 rows.append(
                     "<tr><td>%s</td><td><b>%s</b><br><small>%s</small></td><td>%s</td>"
-                    "<td>%s</td><td>%s</td></tr>" % (
+                    "<td>%s</td><td>%s</td><td>%s</td></tr>" % (
                         a.get("owner", ""), a.get("friendly_name", ""), v["registration"],
-                        v["state"], a.get("mot_expiry_date", "-"), a.get("tax_status", "-")))
+                        v["state"], a.get("mot_expiry_date", "-"), a.get("tax_status", "-"),
+                        note_link))
             self._send(
                 "<html><head><title>DVLA Vehicle Status</title></head><body "
                 "style='font-family:sans-serif'><h2>DVLA Vehicle Status</h2>"
                 "<p>Last refresh: %s &middot; HA: %s</p>"
                 "<table border='1' cellpadding='6' style='border-collapse:collapse'>"
                 "<tr><th>Owner</th><th>Vehicle</th><th>Status</th><th>MOT expiry</th>"
-                "<th>Tax</th></tr>%s</table>"
+                "<th>Tax</th><th>Notes</th></tr>%s</table>"
                 "<p><a href='/api/vehicles'>raw JSON</a></p></body></html>" % (
                     snapshot["last_refresh"], snapshot["ha_base"], "".join(rows)),
                 ctype="text/html")
+        else:
+            self._send({"error": "not found"}, code=404)
+
+    def do_POST(self):
+        if self.path.startswith("/notes/"):
+            reg = self.path[len("/notes/"):].strip("/").upper()
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode(errors="replace")
+            form = urllib.parse.parse_qs(body)
+            text = (form.get("notes", [""])[0]).strip()[:2000]
+            ok = apply_note(reg, text)
+            self._send(saved_page(reg, ok), ctype="text/html")
         else:
             self._send({"error": "not found"}, code=404)
 
