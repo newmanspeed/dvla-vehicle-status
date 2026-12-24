@@ -1,6 +1,6 @@
 name: "DVLA Vehicle Status"
 description: "Polls the official DVLA Vehicle Enquiry API and publishes a sensor per vehicle. Manage your vehicle list in the add-on options."
-version: "1.0.0"
+version: "1.0.1"
 slug: dvla_status
 url: "https://github.com/newmanspeed/dvla-vehicle-status"
 arch:
@@ -19,8 +19,9 @@ options:
   ha_token: ""
   ha_url: ""
   vehicles: |
-    # One vehicle per line:  Owner, REG, Friendly name (optional)
-    # e.g.  Owner, AB12CDE, M3
+    # Entries separated by semicolons or newlines.
+    # Each entry:  Owner, REG, Friendly name (optional)
+    # e.g.  Andy, AB12CDE, M3; Sam, XY12ZYW
   refresh_hours: 6
 schema:
   dvla_api_key: str

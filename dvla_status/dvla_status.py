@@ -12,6 +12,7 @@ Stdlib only: no pip dependencies.
 """
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -47,9 +48,13 @@ def load_options():
 
 
 def parse_vehicles(text):
-    """Lines like 'Owner, AB12CDE' or 'Owner, AB12CDE, BMW M3'."""
+    """Entries like 'Owner, AB12CDE' or 'Owner, AB12CDE, BMW M3'.
+
+    Separated by newlines or semicolons - the HA options form is a
+    single-line box, so pasted multi-line lists lose their newlines.
+    """
     out = []
-    for line in (text or "").splitlines():
+    for line in re.split(r"[\n;]+", text or ""):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
