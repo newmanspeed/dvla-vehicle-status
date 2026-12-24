@@ -261,52 +261,82 @@ TILE_COLORS = {
     "red": ("#c62828", "#fdecea", "\U0001F534"),
 }
 
+TILES_CSS = """
+body{font-family:sans-serif;margin:16px;background:#f4f4f4;color:#1a1a1a}
+@media (prefers-color-scheme: dark){body{background:#111;color:#eee}
+ a.tile{box-shadow:0 1px 6px rgba(0,0,0,.6)}}
+h1{font-size:20px;margin:0 0 2px}
+.meta{font-size:12px;opacity:.6;margin-bottom:14px}
+.meta a{color:#03a9f4}
+.grid{display:flex;flex-wrap:wrap;gap:14px}
+a.tile{display:block;width:230px;border:3px solid;border-radius:14px;
+ padding:10px;text-decoration:none;color:inherit;
+ box-shadow:0 1px 4px rgba(0,0,0,.15)}
+a.tile:hover{filter:brightness(.97)}
+a.tile img{width:100%;height:120px;object-fit:cover;border-radius:8px;
+ display:block}
+.ph{height:120px;border-radius:8px;background:rgba(0,0,0,.06);
+ display:flex;align-items:center;justify-content:center;font-size:52px}
+.name{font-weight:700;font-size:15px;margin-top:8px}
+.sub{opacity:.65;font-size:12px}
+.stat{font-size:13px;margin-top:6px}
+.tax{font-size:12px;opacity:.8;margin-top:2px}
+.note{font-size:12px;margin-top:6px;font-style:italic}
+.hint{font-size:11px;margin-top:8px;opacity:.55}
+.wait{padding:40px;text-align:center;opacity:.7}
+"""
 
-def build_tiles_html(entity_states, addon_url):
-    """Render the whole tile grid as HTML; the dashboard card just prints
-    this attribute (the HA frontend template engine chokes on {% for %})."""
+
+def tiles_page(snapshot):
+    """The full garage page the dashboard iframe embeds."""
     from html import escape as esc
-    tiles = []
-    for ent, payload in entity_states:
-        if payload["state"] == "removed":
-            continue
-        a = payload["attributes"]
+    rows = []
+    for m in snapshot["vehicles"]:
+        a = m["attributes"]
         border, tint, dot = TILE_COLORS.get(a.get("status_color", "green"),
                                             TILE_COLORS["green"])
+        reg = esc(a.get("registration", ""))
         if a.get("image_url"):
-            img = ('<img src="%s" alt="%s" style="width:100%%;height:120px;'
-                   'object-fit:cover;border-radius:8px">'
-                   % (esc(a["image_url"], quote=True),
-                      esc(a.get("friendly_name", ""), quote=True)))
+            img = ('<img src="/photo/%s" alt="%s" '
+                   'onerror="this.style.display=\'none\'">'
+                   % (reg, esc(a.get("friendly_name", ""), quote=True)))
         else:
-            img = ('<div style="height:120px;border-radius:8px;'
-                   'background:rgba(0,0,0,.06);display:flex;align-items:center;'
-                   'justify-content:center;font-size:52px">\U0001F697</div>')
+            img = '<div class="ph">\U0001F697</div>'
         tax = ""
         if a.get("tax_status"):
             due = " · until %s" % a["tax_due_date"] if a.get("tax_due_date") else ""
-            tax = ('<div style="font-size:12px;opacity:.8;margin-top:2px">'
-                   'Tax: %s%s</div>' % (esc(a["tax_status"]), due))
+            tax = '<div class="tax">Tax: %s%s</div>' % (esc(a["tax_status"]), due)
         note = ""
         if a.get("notes"):
-            note = ('<div style="font-size:12px;margin-top:6px;font-style:italic">'
-                    '\U0001F4DD %s</div>' % esc(a["notes"]))
-        tiles.append(
-            '<a href="%s/notes/%s" style="display:block;width:230px;'
-            'border:3px solid %s;border-radius:14px;background:%s;padding:10px;'
-            'text-decoration:none;color:#1a1a1a;box-shadow:0 1px 4px '
-            'rgba(0,0,0,.15)">%s'
-            '<div style="font-weight:700;font-size:15px;margin-top:8px">%s</div>'
-            '<div style="opacity:.65;font-size:12px">%s · %s</div>'
-            '<div style="font-size:13px;margin-top:6px">%s %s</div>%s%s'
-            '<div style="font-size:11px;margin-top:8px;opacity:.55">'
-            'tap to add / edit notes</div></a>' % (
-                addon_url, esc(a.get("registration", "")), border, tint, img,
+            text = a["notes"]
+            if len(text) > 90:
+                text = text[:90] + "…"
+            note = '<div class="note">\U0001F4DD %s</div>' % esc(text)
+        rows.append(
+            '<a class="tile" href="/notes/%s" '
+            'style="border-color:%s;background:%s">%s'
+            '<div class="name">%s</div>'
+            '<div class="sub">%s · %s</div>'
+            '<div class="stat">%s %s</div>%s%s'
+            '<div class="hint">tap to add / edit notes</div></a>' % (
+                reg, border, tint, img,
                 esc(a.get("friendly_name", "")),
                 esc(a.get("registration", "")), esc(a.get("owner", "")),
-                dot, esc(payload["state"]), tax, note))
-    return ('<div style="display:flex;flex-wrap:wrap;gap:14px">%s</div>'
-            % "".join(tiles))
+                dot, esc(m["state"]), tax, note))
+    if rows:
+        body = '<div class="grid">%s</div>' % "".join(rows)
+    else:
+        body = ('<div class="wait">No vehicles yet - the add-on has not '
+                'completed its first refresh.</div>')
+    return (
+        "<html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width'>"
+        "<meta http-equiv='refresh' content='300'>"
+        "<title>DVLA Garage</title><style>%s</style></head><body>"
+        "<h1>\U0001F697 DVLA Garage</h1>"
+        "<div class='meta'>Last refresh: %s · <a href='/'>table view</a>"
+        "</div>%s</body></html>"
+        % (TILES_CSS, snapshot.get("last_refresh") or "never", body))
 
 
 def publish(base, token, entity_states, vehicles_meta, errors, addon_url=""):
@@ -330,7 +360,6 @@ def publish(base, token, entity_states, vehicles_meta, errors, addon_url=""):
                 "vehicles": entity_ids,
                 "last_refresh": _cache["last_refresh"],
                 "addon_url": addon_url,
-                "tiles_html": build_tiles_html(entity_states, addon_url),
             },
         })
     # Retire sensors for vehicles that were removed from the list.
@@ -408,7 +437,7 @@ def notes_page(reg, snapshot):
     return (
         "<html><head><meta name='viewport' content='width=device-width'>"
         "<title>Notes - %s</title><style>%s</style></head><body>"
-        "<p><a href='/'>&larr; back to status</a></p>"
+        "<p><a href='/tiles'>&larr; back to garage</a></p>"
         "<h2>%s <small>(%s)</small></h2>"
         "<form method='post' action='/notes/%s'>"
         "<textarea name='notes' placeholder='Service due, insurance renewal, "
@@ -427,7 +456,7 @@ def saved_page(reg, ok):
         "<html><head><meta name='viewport' content='width=device-width'>"
         "<title>Saved</title><style>%s</style></head><body>"
         "<h2>%s</h2><p><a href='/notes/%s'>Edit again</a> &middot; "
-        "<a href='/'>Back to status</a></p></body></html>"
+        "<a href='/tiles'>Back to garage</a></p></body></html>"
     ) % (PAGE_STYLE, msg, reg)
 
 
@@ -445,6 +474,10 @@ class Handler(BaseHTTPRequestHandler):
             snapshot = json.loads(json.dumps(_cache))
         if self.path.startswith("/api/vehicles"):
             self._send(snapshot)
+        elif self.path == "/tiles" or self.path.startswith("/tiles?"):
+            self._send(tiles_page(snapshot), ctype="text/html")
+        elif self.path.startswith("/photo/"):
+            self._serve_photo(self.path[len("/photo/"):].strip("/").upper())
         elif self.path.startswith("/notes/"):
             reg = self.path[len("/notes/"):].strip("/").upper()
             self._send(notes_page(reg, snapshot), ctype="text/html")
@@ -474,6 +507,40 @@ class Handler(BaseHTTPRequestHandler):
                 ctype="text/html")
         else:
             self._send({"error": "not found"}, code=404)
+
+    def _serve_photo(self, reg):
+        """Serve a car photo: 302 for external URLs, proxy for /local/...
+        paths (which only resolve on the HA origin)."""
+        images = parse_car_images(load_options().get("car_images", ""))
+        url = images.get(reg)
+        if not url:
+            self._send({"error": "no image configured for %s" % reg}, code=404)
+            return
+        if url.startswith(("http://", "https://")):
+            self.send_response(302)
+            self.send_header("Location", url)
+            self.end_headers()
+            return
+        base = _cache.get("ha_base")
+        if not base:
+            self._send({"error": "Home Assistant not reachable"}, code=502)
+            return
+        try:
+            req = urllib.request.Request(
+                base + url,
+                headers={"Authorization": "Bearer %s"
+                           % load_options().get("ha_token", "")})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read()
+                ctype = resp.headers.get("Content-Type", "application/octet-stream")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception as exc:
+            self._send({"error": "could not fetch image: %s" % exc}, code=404)
 
     def do_POST(self):
         if self.path.startswith("/notes/"):
