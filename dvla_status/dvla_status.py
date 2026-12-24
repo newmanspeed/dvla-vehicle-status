@@ -255,6 +255,60 @@ def detect_ha(options):
     return None
 
 
+TILE_COLORS = {
+    "green": ("#2e7d32", "#e8f5e9", "\U0001F7E2"),
+    "yellow": ("#f9a825", "#fff8e1", "\U0001F7E1"),
+    "red": ("#c62828", "#fdecea", "\U0001F534"),
+}
+
+
+def build_tiles_html(entity_states, addon_url):
+    """Render the whole tile grid as HTML; the dashboard card just prints
+    this attribute (the HA frontend template engine chokes on {% for %})."""
+    from html import escape as esc
+    tiles = []
+    for ent, payload in entity_states:
+        if payload["state"] == "removed":
+            continue
+        a = payload["attributes"]
+        border, tint, dot = TILE_COLORS.get(a.get("status_color", "green"),
+                                            TILE_COLORS["green"])
+        if a.get("image_url"):
+            img = ('<img src="%s" alt="%s" style="width:100%%;height:120px;'
+                   'object-fit:cover;border-radius:8px">'
+                   % (esc(a["image_url"], quote=True),
+                      esc(a.get("friendly_name", ""), quote=True)))
+        else:
+            img = ('<div style="height:120px;border-radius:8px;'
+                   'background:rgba(0,0,0,.06);display:flex;align-items:center;'
+                   'justify-content:center;font-size:52px">\U0001F697</div>')
+        tax = ""
+        if a.get("tax_status"):
+            due = " · until %s" % a["tax_due_date"] if a.get("tax_due_date") else ""
+            tax = ('<div style="font-size:12px;opacity:.8;margin-top:2px">'
+                   'Tax: %s%s</div>' % (esc(a["tax_status"]), due))
+        note = ""
+        if a.get("notes"):
+            note = ('<div style="font-size:12px;margin-top:6px;font-style:italic">'
+                    '\U0001F4DD %s</div>' % esc(a["notes"]))
+        tiles.append(
+            '<a href="%s/notes/%s" style="display:block;width:230px;'
+            'border:3px solid %s;border-radius:14px;background:%s;padding:10px;'
+            'text-decoration:none;color:#1a1a1a;box-shadow:0 1px 4px '
+            'rgba(0,0,0,.15)">%s'
+            '<div style="font-weight:700;font-size:15px;margin-top:8px">%s</div>'
+            '<div style="opacity:.65;font-size:12px">%s · %s</div>'
+            '<div style="font-size:13px;margin-top:6px">%s %s</div>%s%s'
+            '<div style="font-size:11px;margin-top:8px;opacity:.55">'
+            'tap to add / edit notes</div></a>' % (
+                addon_url, esc(a.get("registration", "")), border, tint, img,
+                esc(a.get("friendly_name", "")),
+                esc(a.get("registration", "")), esc(a.get("owner", "")),
+                dot, esc(payload["state"]), tax, note))
+    return ('<div style="display:flex;flex-wrap:wrap;gap:14px">%s</div>'
+            % "".join(tiles))
+
+
 def publish(base, token, entity_states, vehicles_meta, errors, addon_url=""):
     with _lock:
         _cache["vehicles"] = vehicles_meta
@@ -276,6 +330,7 @@ def publish(base, token, entity_states, vehicles_meta, errors, addon_url=""):
                 "vehicles": entity_ids,
                 "last_refresh": _cache["last_refresh"],
                 "addon_url": addon_url,
+                "tiles_html": build_tiles_html(entity_states, addon_url),
             },
         })
     # Retire sensors for vehicles that were removed from the list.
