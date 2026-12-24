@@ -1,0 +1,30 @@
+name: "DVLA Vehicle Status"
+description: "Polls the official DVLA Vehicle Enquiry API and publishes a sensor per vehicle. Manage your vehicle list in the add-on options."
+version: "1.0.0"
+slug: dvla_status
+url: "https://github.com/newmanspeed/dvla-vehicle-status"
+arch:
+  - aarch64
+  - armv7
+  - amd64
+init: false
+startup: services
+boot: auto
+ports:
+  "5001/tcp": 5001
+ports_description:
+  "5001/tcp": "DVLA status page (debug/preview)"
+options:
+  dvla_api_key: ""
+  ha_token: ""
+  ha_url: ""
+  vehicles: |
+    # One vehicle per line:  Owner, REG, Friendly name (optional)
+    # e.g.  Owner, AB12CDE, M3
+  refresh_hours: 6
+schema:
+  dvla_api_key: str
+  ha_token: str
+  ha_url: "str?"
+  vehicles: str
+  refresh_hours: int

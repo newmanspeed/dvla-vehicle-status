@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""DVLA Vehicle Status - Home Assistant add-on.
+
+Polls the official DVLA Vehicle Enquiry Service (VES) API for every
+vehicle listed in the add-on options and publishes one sensor per
+vehicle into Home Assistant, plus a master sensor.dvla_garage whose
+'vehicles' attribute lists them all. The dashboard card loops over
+that attribute, so adding or removing a car only means editing the
+add-on's vehicle list - no dashboard or YAML changes needed.
+
+Stdlib only: no pip dependencies.
+"""
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+
+OPTIONS_PATH = "/data/options.json"
+PREV_ENTITIES_PATH = "/data/prev_entities.json"
+DVLA_URL = "https://driver-vehicle-licensing.api.gov.uk/vehicle-enquiry/v1/vehicles"
+PORT = 5001
+# HA core on HAOS is normally reachable on the hassio network as
+# 'homeassistant'; the .2/.1 addresses are fallbacks. An explicit
+# ha_url option (tried first) overrides all of these.
+HA_CANDIDATES = ["http://homeassistant:8123", "http://172.30.32.2:8123", "http://172.30.32.1:8123"]
+MASTER_ENTITY = "sensor.dvla_garage"
+
+_lock = Lock()
+_cache = {"vehicles": [], "last_refresh": None, "ha_base": None, "errors": {}}
+
+
+def log(msg):
+    print("[dvla] %s" % msg, flush=True)
+
+
+def load_options():
+    try:
+        with open(OPTIONS_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception as exc:  # missing/invalid options file
+        log("could not read %s: %s" % (OPTIONS_PATH, exc))
+        return {}
+
+
+def parse_vehicles(text):
+    """Lines like 'Owner, AB12CDE' or 'Owner, AB12CDE, BMW M3'."""
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2 or not parts[1]:
+            continue
+        owner = parts[0] or "Vehicle"
+        reg = parts[1].replace(" ", "").upper()
+        name = parts[2] if len(parts) > 2 else ""
+        out.append({"owner": owner, "reg": reg, "name": name})
+    return out
+
+
+def entity_id_for(v):
+    slug = "".join(c if c.isalnum() else "_" for c in v["reg"].lower()).strip("_")
+    return "sensor.dvla_%s" % slug
+
+
+def dvla_lookup(reg, api_key):
+    req = urllib.request.Request(
+        DVLA_URL,
+        data=json.dumps({"registrationNumber": reg}).encode(),
+        headers={"x-api-key": api_key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode()), None
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode(errors="replace")[:200]
+        except Exception:
+            detail = ""
+        return None, "HTTP %s: %s" % (exc.code, detail)
+    except Exception as exc:
+        return None, str(exc)
+
+
+def days_until(datestr):
+    try:
+        return (datetime.strptime(datestr, "%Y-%m-%d").date() - date.today()).days
+    except Exception:
+        return None
+
+
+def build_sensor(v, data, error):
+    ent = entity_id_for(v)
+    if data is None:
+        return ent, {
+            "state": "Unavailable",
+            "attributes": {
+                "friendly_name": v["name"] or v["reg"],
+                "owner": v["owner"],
+                "registration": v["reg"],
+                "error": error or "lookup failed",
+            },
+        }
+    mot_expiry = data.get("motExpiryDate")
+    mot_days = days_until(mot_expiry)
+    if mot_days is None:
+        mot_state = data.get("motStatus") or "No MOT data"
+    elif mot_days < 0:
+        mot_state = "MOT EXPIRED"
+    elif mot_days <= 30:
+        mot_state = "MOT due in %d days" % mot_days
+    else:
+        mot_state = "MOT valid, %d days left" % mot_days
+    make = (data.get("make") or "").title()
+    friendly = v["name"] or ("%s %s" % (make, v["reg"]) if make else v["reg"])
+    attrs = {
+        "friendly_name": friendly,
+        "owner": v["owner"],
+        "registration": v["reg"],
+        "make": make,
+        "colour": data.get("colour"),
+        "fuel_type": (data.get("fuelType") or "").title() or None,
+        "engine_capacity": data.get("engineCapacity"),
+        "co2_emissions": data.get("co2Emissions"),
+        "year_of_manufacture": data.get("yearOfManufacture"),
+        "first_registration": data.get("monthOfFirstRegistration"),
+        "mot_status": data.get("motStatus"),
+        "mot_expiry_date": mot_expiry,
+        "mot_days_left": mot_days,
+        "tax_status": data.get("taxStatus"),
+        "tax_due_date": data.get("taxDueDate"),
+    }
+    attrs = {k: val for k, val in attrs.items() if val is not None}
+    return ent, {"state": mot_state[:255], "attributes": attrs}
+
+
+def ha_request(base, token, method, path, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        base + path,
+        data=data,
+        headers={"Authorization": "Bearer %s" % token, "Content-Type": "application/json"},
+        method=method,
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status
+
+
+def detect_ha(options):
+    candidates = []
+    if options.get("ha_url"):
+        candidates.append(options["ha_url"].rstrip("/"))
+    candidates += [c for c in HA_CANDIDATES if c not in candidates]
+    token = options.get("ha_token", "")
+    for base in candidates:
+        try:
+            ha_request(base, token, "GET", "/api/")
+            log("Home Assistant reachable at %s" % base)
+            return base
+        except Exception as exc:
+            log("  %s not usable: %s" % (base, exc))
+    return None
+
+
+def publish(base, token, entity_states, vehicles_meta, errors):
+    with _lock:
+        _cache["vehicles"] = vehicles_meta
+        _cache["errors"] = errors
+        _cache["last_refresh"] = datetime.now().isoformat(timespec="seconds")
+        _cache["ha_base"] = base
+    entity_ids = []
+    for ent, payload in entity_states:
+        try:
+            ha_request(base, token, "POST", "/api/states/%s" % ent, payload)
+            entity_ids.append(ent)
+        except Exception as exc:
+            log("failed to push %s: %s" % (ent, exc))
+    if entity_ids:
+        ha_request(base, token, "POST", "/api/states/%s" % MASTER_ENTITY, {
+            "state": str(len(entity_ids)),
+            "attributes": {
+                "friendly_name": "DVLA garage",
+                "vehicles": entity_ids,
+                "last_refresh": _cache["last_refresh"],
+            },
+        })
+    # Retire sensors for vehicles that were removed from the list.
+    try:
+        with open(PREV_ENTITIES_PATH, encoding="utf-8") as fh:
+            prev = set(json.load(fh))
+    except Exception:
+        prev = set()
+    stale = prev - set(entity_ids)
+    for ent in stale:
+        try:
+            ha_request(base, token, "POST", "/api/states/%s" % ent,
+                       {"state": "removed", "attributes": {"friendly_name": ent}})
+            log("marked removed vehicle sensor as retired: %s" % ent)
+        except Exception:
+            pass
+    with open(PREV_ENTITIES_PATH, "w", encoding="utf-8") as fh:
+        json.dump(sorted(entity_ids), fh)
+    log("published %d vehicle sensors to %s" % (len(entity_ids), base))
+
+
+def refresh_once(options):
+    api_key = options.get("dvla_api_key", "")
+    if not api_key:
+        log("no dvla_api_key set - add it in the add-on Configuration tab")
+        return
+    vehicles = parse_vehicles(options.get("vehicles", ""))
+    if not vehicles:
+        log("no vehicles listed in options")
+        return
+    base = _cache.get("ha_base") or detect_ha(options)
+    if not base:
+        log("could not reach Home Assistant - set ha_url if auto-detection fails")
+        return
+    token = options.get("ha_token", "")
+    states, meta, errors = [], [], {}
+    for v in vehicles:
+        data, err = dvla_lookup(v["reg"], api_key)
+        ent, payload = build_sensor(v, data, err)
+        states.append((ent, payload))
+        meta.append({"entity": ent, "owner": v["owner"], "registration": v["reg"],
+                     "state": payload["state"], "attributes": payload["attributes"]})
+        if err:
+            errors[v["reg"]] = err
+            log("%s: %s" % (v["reg"], err))
+        time.sleep(1.5)  # DVLA rate limit is 2 requests/second
+    publish(base, token, states, meta, errors)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, body, ctype="application/json", code=200):
+        raw = body.encode() if isinstance(body, str) else json.dumps(body, indent=1).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        with _lock:
+            snapshot = json.loads(json.dumps(_cache))
+        if self.path.startswith("/api/vehicles"):
+            self._send(snapshot)
+        elif self.path == "/" or self.path.startswith("/index"):
+            rows = []
+            for v in snapshot["vehicles"]:
+                a = v["attributes"]
+                rows.append(
+                    "<tr><td>%s</td><td><b>%s</b><br><small>%s</small></td><td>%s</td>"
+                    "<td>%s</td><td>%s</td></tr>" % (
+                        a.get("owner", ""), a.get("friendly_name", ""), v["registration"],
+                        v["state"], a.get("mot_expiry_date", "-"), a.get("tax_status", "-")))
+            self._send(
+                "<html><head><title>DVLA Vehicle Status</title></head><body "
+                "style='font-family:sans-serif'><h2>DVLA Vehicle Status</h2>"
+                "<p>Last refresh: %s &middot; HA: %s</p>"
+                "<table border='1' cellpadding='6' style='border-collapse:collapse'>"
+                "<tr><th>Owner</th><th>Vehicle</th><th>Status</th><th>MOT expiry</th>"
+                "<th>Tax</th></tr>%s</table>"
+                "<p><a href='/api/vehicles'>raw JSON</a></p></body></html>" % (
+                    snapshot["last_refresh"], snapshot["ha_base"], "".join(rows)),
+                ctype="text/html")
+        else:
+            self._send({"error": "not found"}, code=404)
+
+    def log_message(self, fmt, *args):  # keep stdout tidy
+        pass
+
+
+def main():
+    options = load_options()
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    import threading
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log("status page on port %d" % PORT)
+    while True:
+        options = load_options()  # re-read so option edits apply next cycle
+        try:
+            refresh_once(options)
+        except Exception as exc:
+            log("refresh error: %s" % exc)
+        hours = int(options.get("refresh_hours") or 6)
+        log("next refresh in %d hour(s)" % hours)
+        time.sleep(max(1, hours) * 3600)
+
+
+if __name__ == "__main__":
+    main()
