@@ -270,7 +270,7 @@ h1{font-size:20px;margin:0 0 2px}
 .meta a{color:#03a9f4}
 .grid{display:flex;flex-wrap:wrap;gap:14px}
 a.tile{display:block;width:230px;border:3px solid;border-radius:14px;
- padding:10px;text-decoration:none;color:inherit;
+ padding:10px;text-decoration:none;color:#1a1a1a;
  box-shadow:0 1px 4px rgba(0,0,0,.15)}
 a.tile:hover{filter:brightness(.97)}
 a.tile img{width:100%;height:120px;object-fit:cover;border-radius:8px;
